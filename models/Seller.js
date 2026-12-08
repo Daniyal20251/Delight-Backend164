@@ -6,6 +6,8 @@ const sellerSchema = new mongoose.Schema(
     name: { type: String, required: true },
     phone: { type: String, required: true, unique: true },
     password: { type: String, required: true },
+    email: { type: String, default: "", trim: true, lowercase: true },
+    notifyEmail: { type: Boolean, default: true },
     logoUrl: { type: String, default: "" },
     delivery: { type: Number, default: 0 },
     advanceDelivery: { type: Number, default: 0 },
