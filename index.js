@@ -24,6 +24,8 @@ import ChatMessage from "./models/ChatMessage.js";
 import ChatThread from "./models/ChatThread.js";
 import SellerVerification from "./models/SellerVerification.js";
 import BuyerPayment from "./models/BuyerPayment.js";
+import PushSubscription from "./models/PushSubscription.js";
+import { notifySellerNewOrder, getPublicKey } from "./notify.js";
 
 // ---------------------- APP SETUP ----------------------
 const __filename = fileURLToPath(import.meta.url);
@@ -157,7 +159,7 @@ app.post("/login", async (req, res) => {
 
 app.post("/seller-signup", async (req, res) => {
     try {
-        const { name, phone, password } = req.body;
+        const { name, phone, password, email } = req.body;
 
         if (!name || !phone || !password) {
             return res
@@ -182,6 +184,7 @@ app.post("/seller-signup", async (req, res) => {
             id,
             name,
             phone,
+            email: email ? String(email).trim().toLowerCase() : "",
             password: hashed,
             plan: "free",
         });
@@ -240,6 +243,7 @@ app.post("/seller-login", async (req, res) => {
                 logo: seller.logoUrl || "",
                 delivery: seller.delivery || 0,
                 plan: seller.plan || "free",
+                email: seller.email || "",
             },
             token,
         });
@@ -853,6 +857,84 @@ app.delete("/products/:id", async (req, res) => {
     }
 });
 
+// ---------------------- SELLER AUTH MIDDLEWARE ----------------------
+const authSeller = (req, res, next) => {
+    try {
+        const token = (req.headers.authorization || "").replace("Bearer ", "");
+        req.seller = jwt.verify(token, JWT_SECRET);
+        next();
+    } catch {
+        res.status(401).json({ success: false, message: "Please login again" });
+    }
+};
+
+// ---------------------- PUSH NOTIFICATIONS ----------------------
+app.get("/push/public-key", (req, res) => {
+    const key = getPublicKey();
+    if (!key) return res.status(503).json({ success: false, message: "Push not configured" });
+    res.json({ success: true, key });
+});
+
+app.post("/push/subscribe", authSeller, async (req, res) => {
+    try {
+        const { subscription } = req.body;
+        if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+            return res.status(400).json({ success: false, message: "Invalid subscription" });
+        }
+        await PushSubscription.findOneAndUpdate(
+            { endpoint: subscription.endpoint },
+            {
+                sellerPhone: req.seller.phone,
+                endpoint: subscription.endpoint,
+                keys: subscription.keys,
+                userAgent: (req.headers["user-agent"] || "").slice(0, 200),
+            },
+            { upsert: true, new: true }
+        );
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.post("/push/unsubscribe", authSeller, async (req, res) => {
+    try {
+        await PushSubscription.deleteOne({ endpoint: req.body.endpoint, sellerPhone: req.seller.phone });
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// Test button: seller khud check kar sake ke notification aa rahi hai
+app.post("/push/test", authSeller, async (req, res) => {
+    const { sendPushToSeller } = await import("./notify.js");
+    const r = await sendPushToSeller(req.seller.phone, {
+        title: "✅ Notifications chal rahi hain",
+        body: "Ab naya order aate hi aapko yahan alert milega.",
+        url: "/sellerOrders.html",
+        tag: "test",
+    });
+    res.json({ success: true, ...r });
+});
+
+// Seller apni notification email set/change kare
+app.put("/seller/notification-email", authSeller, async (req, res) => {
+    try {
+        const email = String(req.body.email || "").trim().toLowerCase();
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            return res.status(400).json({ success: false, message: "Valid email likhein" });
+        }
+        await Seller.updateOne(
+            { phone: req.seller.phone },
+            { email, notifyEmail: req.body.notifyEmail !== false }
+        );
+        res.json({ success: true, email });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 // ---------------------- ORDERS ----------------------
 app.post("/place-order", async (req, res) => {
     try {
@@ -871,7 +953,7 @@ app.post("/place-order", async (req, res) => {
             total: Number(product.price) + (product.delivery || 0),
         };
 
-        await Order.create({
+        const createdOrder = await Order.create({
             id,
             productId: Number(productId) || null,
             buyerName,
@@ -881,6 +963,14 @@ app.post("/place-order", async (req, res) => {
             sellerPhone,
             status: "Pending",
         });
+
+        // 🔔 Seller ko push notification + email (fail ho to bhi order save rehta hai)
+        try {
+            const orderSeller = await Seller.findOne({ phone: sellerPhone });
+            await notifySellerNewOrder(createdOrder, orderSeller);
+        } catch (notifyErr) {
+            console.error("Order notification failed:", notifyErr.message);
+        }
 
         res.json({
             success: true,
